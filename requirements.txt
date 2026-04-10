@@ -1,0 +1,85 @@
+# ─── Core ────────────────────────────────────────────────────────
+python-dotenv==1.0.1
+pydantic==2.9.2
+pydantic-settings==2.6.1
+structlog==24.4.0
+tenacity==9.0.0
+rich==13.9.2
+typer==0.12.5
+
+# ─── Anthropic / LLM ─────────────────────────────────────────────
+anthropic==0.34.2
+instructor==1.4.3
+
+# ─── Data Providers ──────────────────────────────────────────────
+yfinance==0.2.43
+polygon-api-client==1.14.1
+fredapi==0.5.2
+newsapi-python==0.2.7
+alpaca-py==0.26.0
+requests==2.32.3
+aiohttp==3.9.5
+
+# ─── Data Processing ─────────────────────────────────────────────
+numpy==2.0.2
+pandas==2.2.3
+scipy==1.14.1
+statsmodels==0.14.3
+pyarrow==17.0.0
+
+# ─── Machine Learning / Quant Models ─────────────────────────────
+scikit-learn==1.5.2
+hmmlearn==0.3.2
+arch==7.1.0                    # GARCH, GJR-GARCH
+optuna==3.6.1
+joblib==1.4.2
+
+# ─── Deep Learning / NLP ─────────────────────────────────────────
+torch==2.4.1
+transformers==4.44.2           # FinBERT (ProsusAI/finbert)
+
+# ─── Portfolio Optimization ──────────────────────────────────────
+cvxpy==1.5.3
+riskfolio-lib==6.3.0
+PyPortfolioOpt==1.5.6
+
+# ─── Financial Analytics ─────────────────────────────────────────
+empyrical==0.5.5
+ta==0.11.0
+pandas-ta==0.3.14b
+pandas-market-calendars==4.4.1
+
+# ─── Database ────────────────────────────────────────────────────
+sqlalchemy==2.0.36
+alembic==1.13.3
+aiosqlite==0.20.0
+asyncpg==0.30.0
+
+# ─── Caching & Messaging ─────────────────────────────────────────
+redis==5.1.1
+aioredis==2.0.1
+
+# ─── Scheduling ──────────────────────────────────────────────────
+APScheduler==3.10.4
+pytz==2024.2
+
+# ─── API Layer & Scheduler ───────────────────────────────────────
+apscheduler>=3.10
+fastapi==0.115.4
+uvicorn[standard]==0.32.1
+python-jose[cryptography]==3.3.0
+python-multipart==0.0.12
+httpx==0.27.2
+websockets==13.1
+
+# ─── Dashboard ───────────────────────────────────────────────────
+dash==2.18.2
+dash-bootstrap-components==1.6.0
+plotly==5.24.1
+
+# ─── Testing ─────────────────────────────────────────────────────
+pytest==8.3.3
+pytest-asyncio==0.24.0
+pytest-cov==5.0.0
+pytest-mock==3.14.0
+freezegun==1.5.1
