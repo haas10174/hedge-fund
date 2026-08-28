@@ -1088,12 +1088,167 @@ def update_trades_tab(n, period_days):
 
 # ─── Tab 6: Backtest ──────────────────────────────────────────────
 
+
+# ─── Backtest: verloopgrafieken ───────────────────────────────────
+
+ROOT = Path(__file__).parent.parent
+EQUITY_CURVE_PATH = ROOT / "backtest_results_equity_curve.csv"
+PROGRESS_PATH = ROOT / "backtest_progress.json"
+
+
+def _load_equity_curve() -> pd.DataFrame:
+    """Het per-dag verloop van de laatste backtest, of leeg als er geen is."""
+    if not EQUITY_CURVE_PATH.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(EQUITY_CURVE_PATH, parse_dates=["date"], index_col="date")
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def _empty_figure(message: str) -> go.Figure:
+    fig = go.Figure()
+    fig.add_annotation(text=message, showarrow=False,
+                       font={"color": COLORS["muted"], "size": 13})
+    fig.update_layout(
+        paper_bgcolor=COLORS["card"], plot_bgcolor=COLORS["card"],
+        xaxis={"visible": False}, yaxis={"visible": False},
+        margin={"l": 20, "r": 20, "t": 20, "b": 20}, height=260,
+    )
+    return fig
+
+
+def _style_axes(fig: go.Figure, height: int, ytitle: str = "") -> go.Figure:
+    fig.update_layout(
+        paper_bgcolor=COLORS["card"], plot_bgcolor=COLORS["card"],
+        font={"color": COLORS["text"], "size": 11},
+        margin={"l": 55, "r": 20, "t": 30, "b": 35},
+        height=height, hovermode="x unified",
+        legend={"orientation": "h", "y": 1.12, "x": 0, "bgcolor": "rgba(0,0,0,0)"},
+    )
+    grid = {"gridcolor": COLORS["border"], "zerolinecolor": COLORS["border"]}
+    fig.update_layout(
+        xaxis={**grid},
+        yaxis={"title": {"text": ytitle}, **grid},
+    )
+    return fig
+
+
+def make_equity_figure(df: pd.DataFrame) -> go.Figure:
+    """Portefeuillewaarde tegen de benchmark, beide geïndexeerd op 100."""
+    if df.empty or "nav" not in df:
+        return _empty_figure("Nog geen backtest gedraaid")
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df["nav"] / df["nav"].iloc[0] * 100,
+        name="Portefeuille", line={"color": COLORS["accent"], "width": 2},
+    ))
+    if "benchmark" in df and df["benchmark"].notna().any():
+        bench = df["benchmark"].ffill()
+        fig.add_trace(go.Scatter(
+            x=df.index, y=bench / bench.iloc[0] * 100,
+            name="Benchmark", line={"color": COLORS["muted"], "width": 1.5, "dash": "dot"},
+        ))
+    fig.update_yaxes(type="log")
+    return _style_axes(fig, 320, "Geïndexeerd (start = 100, log)")
+
+
+def make_drawdown_figure(df: pd.DataFrame) -> go.Figure:
+    """Hoe ver onder de vorige top de portefeuille stond."""
+    if df.empty or "drawdown" not in df:
+        return _empty_figure("Nog geen backtest gedraaid")
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df["drawdown"] * 100, name="Drawdown",
+        fill="tozeroy", line={"color": COLORS["red"], "width": 1},
+        fillcolor="rgba(239,68,68,0.25)",
+    ))
+    return _style_axes(fig, 220, "Onder de top (%)")
+
+
+def make_exposure_figure(df: pd.DataFrame) -> go.Figure:
+    """Het Azië-signaal en hoeveel van de portefeuille daardoor belegd stond."""
+    if df.empty or "gross_exposure" not in df:
+        return _empty_figure("Geen sessie-overlay in deze run")
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df["gross_exposure"] * 100, name="Belegd deel",
+        line={"color": COLORS["green"], "width": 1.5}, fill="tozeroy",
+        fillcolor="rgba(16,185,129,0.15)",
+    ))
+    has_risk_on = "risk_on" in df and df["risk_on"].notna().any()
+    if has_risk_on:
+        fig.add_trace(go.Scatter(
+            x=df.index, y=df["risk_on"], name="Azië/Europa risk-on",
+            line={"color": COLORS["purple"], "width": 1}, yaxis="y2", opacity=0.75,
+        ))
+
+    fig = _style_axes(fig, 260, "Belegd (% van portefeuille)")
+    fig.update_layout(yaxis={"range": [0, 105]})
+
+    # De tweede as pas na _style_axes: die stuurt alleen de primaire aan.
+    if has_risk_on:
+        fig.update_layout(yaxis2={
+            "overlaying": "y", "side": "right", "range": [-1, 1],
+            "title": {"text": "risk-on (−1 = risk-off)",
+                      "font": {"color": COLORS["purple"]}},
+            "tickfont": {"color": COLORS["purple"]},
+            "zeroline": True, "zerolinecolor": COLORS["purple"],
+            "showgrid": False,
+        })
+    return fig
+
+
+def make_progress_display() -> html.Div:
+    """Leest het voortgangsbestand dat een lopende backtest wegschrijft."""
+    import time as _time
+
+    if not PROGRESS_PATH.exists():
+        return html.Div()
+    try:
+        with open(PROGRESS_PATH) as f:
+            p = json.load(f)
+    except Exception:
+        return html.Div()
+
+    stale = _time.time() - p.get("updated_at", 0) > 120
+    if p.get("done"):
+        return html.Div([
+            html.Span("✓ Klaar", style={"color": COLORS["green"], "fontWeight": "bold"}),
+            html.Span(f"  ·  {p.get('elapsed_s', 0):.0f}s  ·  {p.get('trades', 0):,} trades",
+                      style={"color": COLORS["muted"], "fontSize": "0.8rem"}),
+        ])
+    if stale:
+        return html.Div(
+            f"Laatste voortgang {p.get('pct', 0):.0f}% (geen update meer — run gestopt?)",
+            style={"color": COLORS["yellow"], "fontSize": "0.8rem"},
+        )
+
+    pct = p.get("pct", 0)
+    return html.Div([
+        dbc.Progress(value=pct, label=f"{pct:.0f}%", striped=True, animated=True,
+                     color="info", style={"height": "20px"}),
+        html.Div(
+            f"{p.get('date', '')}  ·  NAV ${p.get('nav', 0):,.0f} "
+            f"({p.get('return_pct', 0) * 100:+.1f}%)  ·  {p.get('regime', '')}  ·  "
+            f"{p.get('trades', 0):,} trades  ·  {p.get('elapsed_s', 0):.0f}s",
+            style={"color": COLORS["muted"], "fontSize": "0.75rem", "marginTop": "6px"},
+        ),
+    ])
+
+
 def make_backtest_tab():
     results_path = Path(__file__).parent.parent / "backtest_results.json"
     data = {}
     if results_path.exists():
         with open(results_path) as f:
             data = json.load(f)
+
+    curve = _load_equity_curve()
 
     result_display = html.Div()
     if data:
@@ -1163,12 +1318,40 @@ def make_backtest_tab():
                                    style={"width": "100%", "fontWeight": "bold"}),
                         html.Div(id="bt-status", className="mt-2",
                                  style={"color": COLORS["muted"], "fontSize": "0.8rem", "textAlign": "center"}),
+                        html.Hr(style={"borderColor": COLORS["border"]}),
+                        dbc.Label("Voortgang", style={"color": COLORS["muted"], "fontSize": "0.8rem"}),
+                        html.Div(id="bt-progress"),
                     ])
                 ], style={"backgroundColor": COLORS["card"], "border": f"1px solid {COLORS['border']}"}),
             ], width=3),
             dbc.Col([
                 dbc.Card([
-                    dbc.CardHeader("Laatste Backtest Resultaten",
+                    dbc.CardHeader("Verloop van de portefeuille",
+                                   style={"color": COLORS["text"], "backgroundColor": COLORS["card"]}),
+                    dbc.CardBody([
+                        dcc.Graph(figure=make_equity_figure(curve), config={"displayModeBar": False}),
+                        dcc.Graph(figure=make_drawdown_figure(curve), config={"displayModeBar": False}),
+                    ]),
+                ], style={"backgroundColor": COLORS["card"], "border": f"1px solid {COLORS['border']}",
+                          "marginBottom": "16px"}),
+
+                dbc.Card([
+                    dbc.CardHeader("Azië/Europa-signaal en belegd deel",
+                                   style={"color": COLORS["text"], "backgroundColor": COLORS["card"]}),
+                    dbc.CardBody([
+                        html.P(
+                            "De paarse lijn is het risk-on signaal uit de Aziatische en Europese "
+                            "sessies van dezelfde dag; de groene vlak eronder is hoeveel procent "
+                            "van de portefeuille daardoor belegd stond in plaats van in cash.",
+                            style={"color": COLORS["muted"], "fontSize": "0.8rem"},
+                        ),
+                        dcc.Graph(figure=make_exposure_figure(curve), config={"displayModeBar": False}),
+                    ]),
+                ], style={"backgroundColor": COLORS["card"], "border": f"1px solid {COLORS['border']}",
+                          "marginBottom": "16px"}),
+
+                dbc.Card([
+                    dbc.CardHeader("Cijfers van de laatste run",
                                    style={"color": COLORS["text"], "backgroundColor": COLORS["card"]}),
                     dbc.CardBody([
                         result_display if data else html.P(
@@ -1199,23 +1382,40 @@ def run_backtest_callback(n_clicks, start, end, capital):
         warnings.filterwarnings("ignore")
         from backtest.runner import run_single, save_results
 
-        tickers = [
-            "AAPL","MSFT","GOOGL","AMZN","NVDA","META","JPM","JNJ","V","PG",
-            "UNH","HD","MA","XOM","LLY","ABBV","MRK","PEP","KO","AVGO",
-            "CSCO","ACN","MCD","WMT","BAC","CRM","ADBE","TMO","COST","NKE",
-        ]
-        report = run_single(
-            tickers=tickers,
+        from config.settings import settings
+
+        report, engine = run_single(
+            tickers=list(settings.universe),
             start=start,
             end=end,
             initial_capital=float(capital or 100000),
             warmup_bars=252,
             verbose=False,
+            return_engine=True,
+            progress_path=str(PROGRESS_PATH),
         )
-        save_results(report, "backtest_results.json")
-        return f"Klaar! Sharpe={report.sharpe:.3f} | Return={report.total_return*100:+.1f}% | Herlaad de pagina voor resultaten."
+        save_results(report, str(ROOT / "backtest_results.json"))
+
+        curve = engine.equity_curve()
+        if not curve.empty:
+            curve.to_csv(EQUITY_CURVE_PATH)
+
+        return (
+            f"Klaar! Sharpe={report.sharpe:.3f} | "
+            f"Return={report.total_return * 100:+.1f}% | "
+            "Herlaad de pagina voor de grafieken."
+        )
     except Exception as e:
         return f"Fout: {str(e)[:120]}"
+
+
+@app.callback(
+    Output("bt-progress", "children"),
+    Input("interval-slow", "n_intervals"),
+    prevent_initial_call=False,
+)
+def update_backtest_progress(n):
+    return make_progress_display()
 
 
 # ─── Clock callback ───────────────────────────────────────────────

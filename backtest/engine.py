@@ -81,6 +81,10 @@ class BacktestConfig:
     session_smoothing_days: int = 3        # demping tegen ruis en turnover
     session_tilt_strength: float = 0.50    # hoe hard de factorweging kantelt
     session_gross_step: float = 0.10       # exposure in stappen: rem op turnover
+
+    # Voortgang wegschrijven zodat het dashboard een lopende run kan volgen.
+    progress_path: str | None = None
+    progress_every: int = 21               # ~1x per handelsmaand
     session_sources: tuple[str, ...] = ("cache", "stooq", "yfinance")
 
     # Factor gewichten
@@ -122,6 +126,8 @@ class BacktestEngine:
         self._overlay = None
         self._session_features: pd.DataFrame | None = None
         self._gross_history: list[tuple[Any, float]] = []
+        self.nav_series: pd.Series | None = None
+        self.benchmark_series: pd.Series | None = None
         self._technical_scores: pd.Series | None = None
         self._target_weights: dict[str, float] = {}
 
@@ -228,6 +234,9 @@ class BacktestEngine:
 
             # ── Voortgang loggen ──────────────────────────────────
             eval_bar = bar.bar_index - self.feed.config.warmup_bars
+            if self.cfg.progress_path and eval_bar % self.cfg.progress_every == 0:
+                self._write_progress(bar, eval_bar)
+
             if eval_bar % 63 == 0 and verbose and eval_bar > 0:
                 nav = self.broker.get_nav(bar.close)
                 ret = (nav / self.cfg.initial_capital - 1) * 100
@@ -269,6 +278,11 @@ class BacktestEngine:
                 bench_series = bench_series / bench_series.iloc[0] * self.cfg.initial_capital
             else:
                 bench_series = None
+
+        self.nav_series = nav_series
+        self.benchmark_series = bench_series
+        if self.cfg.progress_path:
+            self._write_progress(None, self.feed.eval_bars, done=True)
 
         report = compute_metrics(
             nav_series=nav_series,
@@ -343,6 +357,65 @@ class BacktestEngine:
                 ] if c in self._session_features.columns
             ]
             df = df.join(self._session_features[cols], how="left")
+        return df
+
+    def _write_progress(self, bar, eval_bar: int, done: bool = False) -> None:
+        """
+        Schrijft de voortgang naar een klein JSON-bestand dat het dashboard
+        pollt. Een mislukte schrijfactie mag de backtest nooit afbreken.
+        """
+        import json
+
+        try:
+            total = max(self.feed.eval_bars, 1)
+            payload = {
+                "done": done,
+                "pct": round(100.0 * min(eval_bar, total) / total, 1),
+                "bar": int(eval_bar),
+                "total_bars": int(total),
+                "rebalances": self._rebalance_count,
+                "trades": len(self.broker.fills),
+                "updated_at": time.time(),
+                "elapsed_s": round(time.time() - self._start_time, 1),
+            }
+            if bar is not None:
+                payload["date"] = str(bar.date.date())
+                nav = self.broker.get_nav(bar.close)
+                payload["nav"] = round(float(nav), 2)
+                payload["return_pct"] = round(nav / self.cfg.initial_capital - 1, 6)
+                payload["regime"] = str(self._current_regime)
+                if self._gross_history:
+                    payload["gross_exposure"] = round(self._gross_history[-1][1], 3)
+            with open(self.cfg.progress_path, "w") as f:
+                json.dump(payload, f)
+        except Exception as e:
+            logger.debug("Voortgang schrijven mislukt: %s", e)
+
+    def equity_curve(self) -> pd.DataFrame:
+        """
+        Het volledige verloop per handelsdag: portefeuillewaarde, benchmark,
+        drawdown, gekozen bruto-exposure en de onderliggende sessie-features.
+        Dit is wat het dashboard tekent.
+        """
+        if self.nav_series is None or self.nav_series.empty:
+            return pd.DataFrame()
+
+        df = pd.DataFrame({"nav": self.nav_series})
+        df["return_pct"] = df["nav"] / df["nav"].iloc[0] - 1
+
+        running_max = df["nav"].cummax()
+        df["drawdown"] = df["nav"] / running_max - 1
+
+        if self.benchmark_series is not None and not self.benchmark_series.empty:
+            bench = self.benchmark_series.reindex(df.index).ffill()
+            df["benchmark"] = bench
+            df["benchmark_return_pct"] = bench / bench.iloc[0] - 1
+
+        diag = self.session_diagnostics()
+        if not diag.empty:
+            df = df.join(diag, how="left")
+
+        df.index.name = "date"
         return df
 
     # ─── Interne compute methoden ─────────────────────────────────

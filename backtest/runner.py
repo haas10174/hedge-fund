@@ -40,6 +40,7 @@ def run_single(
     benchmark: str = "SPY",
     sources: tuple[str, ...] = ("cache", "stooq", "yfinance"),
     return_engine: bool = False,
+    progress_path: str | None = None,
 ):
     """Eén backtest over het gevraagde venster. De warmup wordt vóór `start`
     opgehaald, zodat de volledige gevraagde periode ook echt geëvalueerd wordt."""
@@ -60,6 +61,7 @@ def run_single(
         benchmark_ticker=benchmark,
         use_global_sessions=use_sessions,
         session_sources=sources,
+        progress_path=progress_path,
     )
     engine = BacktestEngine(feed, config)
     report = engine.run(verbose=verbose)
@@ -209,6 +211,7 @@ def compare_sessions(
     warmup_bars: int,
     sources: tuple[str, ...],
     output_prefix: str = "backtest_results",
+    progress_path: str | None = None,
 ) -> None:
     """
     Draait dezelfde strategie twee keer: met en zonder de Azië/Europa-overlay.
@@ -221,17 +224,16 @@ def compare_sessions(
             tickers=tickers, start=start, end=end,
             initial_capital=initial_capital, warmup_bars=warmup_bars,
             use_sessions=use_sessions, sources=sources,
-            verbose=True, return_engine=True,
+            verbose=True, return_engine=True, progress_path=progress_path,
         )
         results[label] = report
         save_results(report, f"{output_prefix}_{label}.json")
 
-        if use_sessions:
-            diag = engine.session_diagnostics()
-            if not diag.empty:
-                path = f"{output_prefix}_session_diagnostics.csv"
-                diag.to_csv(path)
-                logger.info("Sessie-diagnostiek opgeslagen in %s", path)
+        curve = engine.equity_curve()
+        if not curve.empty:
+            path = f"{output_prefix}_{label}_equity_curve.csv"
+            curve.to_csv(path)
+            logger.info("Verloop (%d dagen) opgeslagen in %s", len(curve), path)
 
     b, s_ = results["baseline"], results["sessions"]
     rows = [
@@ -284,6 +286,8 @@ def main() -> None:
     parser.add_argument("--sources", default="cache,stooq,yfinance",
                         help="Databronnen op volgorde")
     parser.add_argument("--output", default="backtest_results.json", help="Output bestand")
+    parser.add_argument("--progress", default="backtest_progress.json",
+                        help="Pad waar de voortgang wordt weggeschreven (dashboard leest dit)")
     parser.add_argument("--tickers", default=None,
                         help="Komma-gescheiden tickers (default: settings.universe)")
     parser.add_argument("--max-tickers", type=int, default=None,
@@ -314,6 +318,7 @@ def main() -> None:
             tickers=tickers, start=start, end=end,
             initial_capital=args.capital, warmup_bars=args.warmup,
             sources=sources, output_prefix=args.output.replace(".json", ""),
+            progress_path=args.progress,
         )
         return
 
@@ -340,17 +345,18 @@ def main() -> None:
         benchmark=args.benchmark,
         sources=sources,
         return_engine=True,
+        progress_path=args.progress,
     )
     save_results(report, args.output, extra={
         "universe_size": len(tickers),
         "sessions_enabled": not args.no_sessions,
     })
 
-    diag = engine.session_diagnostics()
-    if not diag.empty:
-        path = args.output.replace(".json", "_session_diagnostics.csv")
-        diag.to_csv(path)
-        logger.info("Sessie-diagnostiek opgeslagen in %s", path)
+    curve = engine.equity_curve()
+    if not curve.empty:
+        path = args.output.replace(".json", "_equity_curve.csv")
+        curve.to_csv(path)
+        logger.info("Verloop (%d dagen) opgeslagen in %s", len(curve), path)
 
 
 if __name__ == "__main__":
