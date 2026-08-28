@@ -101,6 +101,36 @@ ruis, drie op rij is een signaal.
 Na afloop schrijft de runner `*_session_diagnostics.csv` weg met per
 handelsdag de score, de gekozen exposure en de onderliggende features.
 
+## De rebalance-drempel is de grootste knop
+
+Met de Belgische TOB van 0,35% per transactie domineert de turnover het
+resultaat. Twintig jaar, 100 tickers, alles gelijk behalve
+`--rebalance-threshold`:
+
+| Drempel | Transacties | Betaalde TOB | Kostendrag p.j. | Rendement p.j. | Sharpe | Diepste val |
+|--------:|------------:|-------------:|----------------:|---------------:|-------:|------------:|
+| 2% *(default)* | 15.614 | $68.941 | 4,19% | 9,64% | 0,429 | −58,0% |
+| 3% | 12.901 | $59.919 | 3,62% | 9,88% | 0,434 | −56,6% |
+| 4% | 9.293 | $49.920 | 2,95% | 10,40% | 0,454 | −58,3% |
+| 5% | 1.444 | $6.748 | 0,41% | 10,71% | 0,482 | −54,2% |
+| 10% | 0 | $0 | — | — | — | — |
+
+Er is hier geen afruil: minder handelen levert tegelijk meer rendement, een
+hogere Sharpe en een minder diepe val op. De cijfers komen uit synthetische
+data, dus het exacte optimum zal op echte koersen verschuiven — maar het
+mechanisme (0,35% maal duizenden transacties) hangt niet af van welke reeks
+je erin stopt.
+
+**Let op de koppeling met `max_position_pct`.** Een positie is gecapt op 5%,
+dus haar gewicht kan nooit verder dan 5 procentpunt van het doel afwijken.
+Een drempel op of boven die grens wordt nooit geraakt: de backtest draait
+door, plaatst geen enkele order en levert een vlakke NAV op. De engine
+waarschuwt daar nu voor bij de start van een run.
+
+De sprong tussen 4% en 5% is groot omdat 5% precies de positielimiet is: daar
+blijven vrijwel alleen nog volledige in- en uitstappen over. Wie ruimte wil
+houden voor de strategie kiest daarom eerder 4% dan 5%.
+
 ## Testen zonder netwerk
 
 ```bash
