@@ -41,6 +41,7 @@ def run_single(
     sources: tuple[str, ...] = ("cache", "stooq", "yfinance"),
     return_engine: bool = False,
     progress_path: str | None = None,
+    rebalance_threshold: float | None = None,
 ):
     """Eén backtest over het gevraagde venster. De warmup wordt vóór `start`
     opgehaald, zodat de volledige gevraagde periode ook echt geëvalueerd wordt."""
@@ -62,6 +63,8 @@ def run_single(
         use_global_sessions=use_sessions,
         session_sources=sources,
         progress_path=progress_path,
+        **({"rebalance_threshold": rebalance_threshold}
+           if rebalance_threshold is not None else {}),
     )
     engine = BacktestEngine(feed, config)
     report = engine.run(verbose=verbose)
@@ -282,6 +285,9 @@ def main() -> None:
                         help="Azie/Europa sessie-overlay uitschakelen")
     parser.add_argument("--compare-sessions", action="store_true",
                         help="Twee runs: met en zonder sessie-overlay")
+    parser.add_argument("--rebalance-threshold", type=float, default=None,
+                        help="Minimale gewichtsafwijking voor een rebalance "
+                             "(default 0.02). Hoger = minder turnover en minder TOB.")
     parser.add_argument("--benchmark", default="SPY", help="Benchmark ticker")
     parser.add_argument("--sources", default="cache,stooq,yfinance",
                         help="Databronnen op volgorde")
@@ -346,10 +352,12 @@ def main() -> None:
         sources=sources,
         return_engine=True,
         progress_path=args.progress,
+        rebalance_threshold=args.rebalance_threshold,
     )
     save_results(report, args.output, extra={
         "universe_size": len(tickers),
         "sessions_enabled": not args.no_sessions,
+        "rebalance_threshold": args.rebalance_threshold,
     })
 
     curve = engine.equity_curve()
