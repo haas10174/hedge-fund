@@ -125,7 +125,7 @@ def compute_metrics(
     fills: list,
     benchmark_prices: pd.Series | None = None,
     initial_capital: float = 100_000.0,
-    risk_free_rate: float = 0.045,      # 4.5% risk-free (US T-bill 2024)
+    risk_free_rate: float = 0.02,       # ~gemiddelde 3M T-bill 2005-2025
     start_date: str = "",
     end_date: str = "",
 ) -> PerformanceReport:
@@ -141,7 +141,10 @@ def compute_metrics(
 
     # ─── Total & annualized return ────────────────────────────────
     total_ret = (nav_series.iloc[-1] / nav_series.iloc[0]) - 1
-    years = n_days / trading_days_per_year
+    if isinstance(nav_series.index, pd.DatetimeIndex) and len(nav_series) > 1:
+        years = (nav_series.index[-1] - nav_series.index[0]).days / 365.25
+    else:
+        years = n_days / trading_days_per_year
     ann_ret = (1 + total_ret) ** (1 / years) - 1 if years > 0 else 0.0
 
     # ─── Volatility ───────────────────────────────────────────────
@@ -224,9 +227,12 @@ def compute_metrics(
     if fills:
         trade_returns = []
         for fill in fills:
-            if fill.side == "sell":
-                pnl_pct = (fill.fill_price - getattr(fill, "avg_cost", fill.fill_price)) / max(fill.fill_price, 1)
-                trade_returns.append(pnl_pct)
+            if fill.side != "sell":
+                continue
+            cost_basis = getattr(fill, "avg_cost_at_fill", 0.0)
+            if cost_basis <= 0:
+                continue    # geen bekende kostprijs -> telt niet mee als trade
+            trade_returns.append((fill.fill_price - cost_basis) / cost_basis)
 
         if trade_returns:
             tr = pd.Series(trade_returns)
@@ -246,13 +252,13 @@ def compute_metrics(
 
     # ─── Monthly returns ──────────────────────────────────────────
     monthly = {}
-    if hasattr(nav_series.index, "to_period"):
-        try:
-            monthly_nav = nav_series.resample("M").last()
-            monthly_ret = monthly_nav.pct_change().dropna()
-            monthly = {str(idx): round(float(v), 6) for idx, v in monthly_ret.items()}
-        except Exception:
-            pass
+    if isinstance(nav_series.index, pd.DatetimeIndex):
+        monthly_nav = nav_series.resample("ME").last()
+        monthly_ret = monthly_nav.pct_change().dropna()
+        monthly = {
+            idx.strftime("%Y-%m"): round(float(v), 6)
+            for idx, v in monthly_ret.items()
+        }
 
     monthly_vals = list(monthly.values())
     best_month = max(monthly_vals) if monthly_vals else 0.0

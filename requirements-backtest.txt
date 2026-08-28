@@ -1,0 +1,49 @@
+# ─────────────────────────────────────────────────────────────────
+# Minimale set om de backtest te draaien.
+#
+# requirements.txt installeert het volledige live-tradingsysteem —
+# PyTorch, transformers, alpaca, redis, fastapi — ruim 2 GB die de
+# backtest niet aanraakt. Dit bestand bevat alleen wat
+# `python backtest/runner.py` daadwerkelijk importeert.
+#
+#   pip install -r requirements-backtest.txt
+# ─────────────────────────────────────────────────────────────────
+
+# Kern
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+
+# Configuratie (config/settings.py)
+pydantic>=2.5
+pydantic-settings>=2.1
+python-dotenv>=1.0
+
+# Databronnen: Stooq via requests, yfinance als fallback
+requests>=2.31
+yfinance>=0.2.40
+
+# Regimedetectie (backtest/engine.py -> GaussianHMM)
+hmmlearn>=0.3.0
+scikit-learn>=1.3
+
+# Portefeuille-optimalisatie: MVO en Black-Litterman.
+# Zonder dit pakket falen die twee en valt de engine stil terug op
+# gelijke gewichten — de backtest draait dan, maar meet iets anders
+# dan de strategie die je denkt te testen.
+PyPortfolioOpt>=1.5.5
+# PyPortfolioOpt 1.6 vergeet packaging als afhankelijkheid te declareren;
+# zonder deze regel faalt `from pypfopt import ...` met ModuleNotFoundError.
+packaging>=23.0
+
+# Optioneel: riskfolio-lib versnelt HRP en risk parity. Zonder dit
+# pakket gebruiken die twee een ingebouwde pandas-fallback, dus het
+# is niet vereist.
+# riskfolio-lib>=6.0
+
+# ─── Alleen nodig voor het dashboard (python dashboard/app.py) ────
+# dash>=2.17
+# dash-bootstrap-components>=1.6
+# dash-cytoscape>=1.0
+# plotly>=5.20
+# pytz>=2024.1

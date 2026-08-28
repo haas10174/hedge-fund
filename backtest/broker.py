@@ -42,6 +42,7 @@ class Fill:
     slippage: float
     bar_index: int
     date: Any = None
+    avg_cost_at_fill: float = 0.0    # kostprijs van de positie op moment van fill
 
     @property
     def total_cost(self) -> float:
@@ -110,6 +111,7 @@ class BacktestBroker:
         self.fills: list[Fill] = []
         self.nav_history: list[float] = []
         self.cash_history: list[float] = []
+        self.nav_dates: list[Any] = []
 
     # ─── Order indiening ──────────────────────────────────────────
 
@@ -167,15 +169,21 @@ class BacktestBroker:
             if ticker not in bar.open.index:
                 continue
 
-            fill_price_base = bar.open[ticker]
+            fill_price_base = bar.open.get(ticker, np.nan)
+            bar_high = bar.high.get(ticker, np.nan)
+            bar_low = bar.low.get(ticker, np.nan)
             if pd.isna(fill_price_base) or fill_price_base <= 0:
                 continue
+            if pd.isna(bar_high) or pd.isna(bar_low):
+                continue    # geen betrouwbare bar -> deze dag niet handelen
 
             # Target shares berekenen
             target_value = order.target_weight * nav
             current_shares = self.positions.get(ticker, Position(ticker)).shares
             current_value = current_shares * fill_price_base
             delta_value = target_value - current_value
+            if pd.isna(delta_value) or pd.isna(target_value):
+                continue
             shares = int(abs(delta_value) / fill_price_base)
 
             if shares == 0:
@@ -202,7 +210,7 @@ class BacktestBroker:
                 fill_price = fill_price_base - spread_cost / 2 - impact
 
             # Prijs clamp: moet binnen high/low bar vallen
-            fill_price = max(bar.low[ticker], min(bar.high[ticker], fill_price))
+            fill_price = max(float(bar_low), min(float(bar_high), fill_price))
 
             # Commissie (IBKR tiered)
             commission = max(self.min_commission, shares * self.commission_rate)
@@ -213,6 +221,8 @@ class BacktestBroker:
             # Cash update
             gross = shares * fill_price
             total_cost = gross + commission + tob
+
+            avg_cost_before = self.positions.get(ticker, Position(ticker)).avg_cost
 
             if order.side == "buy":
                 if self.cash < total_cost:
@@ -239,6 +249,7 @@ class BacktestBroker:
                 slippage=impact * shares,
                 bar_index=bar.bar_index,
                 date=bar.date,
+                avg_cost_at_fill=avg_cost_before,
             )
             self.fills.append(fill)
             executed.append(fill)
@@ -246,16 +257,19 @@ class BacktestBroker:
         self.pending_orders.clear()
         self.nav_history.append(self.get_nav(bar.close))
         self.cash_history.append(self.cash)
+        self.nav_dates.append(bar.date)
 
         return executed
 
     # ─── Portfolio metrics ────────────────────────────────────────
 
     def get_nav(self, prices: pd.Series) -> float:
-        equity = sum(
-            pos.shares * prices.get(ticker, pos.avg_cost)
-            for ticker, pos in self.positions.items()
-        )
+        equity = 0.0
+        for ticker, pos in self.positions.items():
+            price = prices.get(ticker, np.nan)
+            if pd.isna(price) or price <= 0:
+                price = pos.avg_cost      # laatst bekende waardering
+            equity += pos.shares * float(price)
         return self.cash + equity
 
     def get_weights(self, prices: pd.Series, nav: float | None = None) -> dict[str, float]:
@@ -263,11 +277,15 @@ class BacktestBroker:
             nav = self.get_nav(prices)
         if nav <= 0:
             return {}
-        return {
-            ticker: pos.shares * prices.get(ticker, 0) / nav
-            for ticker, pos in self.positions.items()
-            if pos.shares > 0
-        }
+        weights = {}
+        for ticker, pos in self.positions.items():
+            if pos.shares <= 0:
+                continue
+            price = prices.get(ticker, np.nan)
+            if pd.isna(price) or price <= 0:
+                price = pos.avg_cost
+            weights[ticker] = pos.shares * float(price) / nav
+        return weights
 
     def get_positions_df(self, prices: pd.Series) -> pd.DataFrame:
         rows = []
@@ -294,8 +312,19 @@ class BacktestBroker:
     def total_slippage(self) -> float:
         return sum(f.slippage for f in self.fills)
 
-    def get_nav_series(self) -> pd.Series:
-        return pd.Series(self.nav_history)
+    def get_nav_series(self, since: Any = None) -> pd.Series:
+        """
+        NAV-tijdreeks geïndexeerd op datum. `since` knipt de warmup-periode
+        eraf: NAV die vlak ligt omdat er nog niet gehandeld werd, verlaagt
+        anders kunstmatig de gemeten volatiliteit.
+        """
+        if self.nav_dates and len(self.nav_dates) == len(self.nav_history):
+            series = pd.Series(self.nav_history, index=pd.DatetimeIndex(self.nav_dates))
+        else:
+            series = pd.Series(self.nav_history)
+        if since is not None and isinstance(series.index, pd.DatetimeIndex):
+            series = series.loc[series.index >= pd.Timestamp(since)]
+        return series
 
     # ─── Intern ───────────────────────────────────────────────────
 
