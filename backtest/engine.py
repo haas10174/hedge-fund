@@ -44,6 +44,10 @@ from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
+# Langste terugblik van welke indicator dan ook (12-1 momentum, 52w high,
+# 252-daagse covariantie) plus marge voor het inlopen van rolling vensters.
+LOOKBACK_BARS = 300
+
 
 @dataclass
 class BacktestConfig:
@@ -65,6 +69,19 @@ class BacktestConfig:
     use_low_vol: bool = True
     use_technical: bool = True
     use_pairs: bool = False    # extra berekening
+
+    # ─── Globale sessie-overlay (Azië / Europa) ───────────────────
+    # Azië en Europa sluiten voordat de VS opent, dus hun dagrange en
+    # high/low-breakouts zijn bruikbare informatie op het moment dat wij
+    # onze orders voor de volgende Amerikaanse open indienen.
+    use_global_sessions: bool = True
+    session_sensitivity: float = 0.45      # hoe hard risk-on/off de exposure stuurt
+    session_min_gross: float = 0.35        # ondergrens bruto-exposure bij risk-off
+    session_max_gross: float = 1.00        # bovengrens (geen leverage)
+    session_smoothing_days: int = 3        # demping tegen ruis en turnover
+    session_tilt_strength: float = 0.50    # hoe hard de factorweging kantelt
+    session_gross_step: float = 0.10       # exposure in stappen: rem op turnover
+    session_sources: tuple[str, ...] = ("cache", "stooq", "yfinance")
 
     # Factor gewichten
     momentum_weight: float = 0.30
@@ -102,6 +119,9 @@ class BacktestEngine:
         self._hmm_model = None
         self._hmm_label_map: dict[int, str] = {}
         self._factor_scores: pd.DataFrame | None = None
+        self._overlay = None
+        self._session_features: pd.DataFrame | None = None
+        self._gross_history: list[tuple[Any, float]] = []
         self._technical_scores: pd.Series | None = None
         self._target_weights: dict[str, float] = {}
 
@@ -119,6 +139,9 @@ class BacktestEngine:
         tickers = self.feed.tickers
         benchmark = self.cfg.benchmark_ticker
 
+        if self.cfg.use_global_sessions:
+            self._build_session_overlay(verbose=verbose)
+
         if verbose:
             logger.info("=" * 55)
             logger.info("BACKTEST START")
@@ -128,13 +151,10 @@ class BacktestEngine:
             logger.info("  Capital:   $%.0f", self.cfg.initial_capital)
             logger.info("=" * 55)
 
-        # Benchmark data ophalen
-        benchmark_nav: list[float] = []
-        benchmark_prices: pd.Series | None = None
-        if benchmark in tickers:
-            benchmark_prices_df = self.feed.prices_up_to(len(self.feed._prices) - 1)
-            if benchmark in benchmark_prices_df.columns:
-                benchmark_prices = benchmark_prices_df[benchmark]
+        # Benchmark: apart meegeleverd door de feed, buiten het universum.
+        benchmark_prices: pd.Series | None = getattr(self.feed, "benchmark", None)
+        if benchmark_prices is None and benchmark in tickers:
+            benchmark_prices = self.feed._prices[benchmark]
 
         for bar in self.feed:
             self._bar_count += 1
@@ -158,19 +178,26 @@ class BacktestEngine:
                 continue
 
             # ── Regime detectie ───────────────────────────────────
-            returns = self.feed.returns_up_to(bar.bar_index)
+            # Geen enkele indicator kijkt verder terug dan 252 bars, dus het
+            # venster wordt daar (met marge) op begrensd.
+            returns = self.feed.returns_up_to(bar.bar_index, window=LOOKBACK_BARS)
             self._current_regime = self._detect_regime(returns, bar.bar_index)
 
             # ── Factor scores ─────────────────────────────────────
-            prices_so_far = self.feed.prices_up_to(bar.bar_index)
+            prices_so_far = self.feed.prices_up_to(bar.bar_index, window=LOOKBACK_BARS)
             self._factor_scores = self._compute_factors(prices_so_far, returns)
 
             # ── Technische scores ─────────────────────────────────
             if self.cfg.use_technical:
                 self._technical_scores = self._compute_technical(prices_so_far)
 
-            # ── Alpha generatie ───────────────────────────────────
-            alpha_scores = self._compute_alpha(returns)
+            # ── Alpha generatie (met sessie-tilt) ─────────────────
+            factor_tilt = (
+                self._overlay.factor_tilt(bar.date)
+                if self._overlay is not None and self._overlay.available
+                else None
+            )
+            alpha_scores = self._compute_alpha(returns, factor_tilt)
             if alpha_scores.empty:
                 continue
 
@@ -182,16 +209,22 @@ class BacktestEngine:
             # ── Risk checks ───────────────────────────────────────
             new_weights = self._apply_risk_limits(new_weights)
 
+            # ── Sessie-overlay: bruto-exposure sturen ─────────────
+            # Een zwakke Aziatische sessie (close tegen de dag-low, breakout
+            # omlaag, brede range) schuift kapitaal naar cash vóór de VS opent.
+            gross = 1.0
+            if self._overlay is not None and self._overlay.available:
+                gross = self._overlay.gross_exposure(bar.date)
+                if gross != 1.0:
+                    new_weights = {t: w * gross for t, w in new_weights.items()}
+            self._gross_history.append((bar.date, gross))
+
             # ── Rebalancing drempel ───────────────────────────────
             current_weights = self.broker.get_weights(bar.close)
             if self._needs_rebalance(current_weights, new_weights):
                 self.broker.submit_target_weights(new_weights, bar.close, bar.bar_index)
                 self._target_weights = new_weights
                 self._rebalance_count += 1
-
-            # ── Benchmark NAV bijhouden ───────────────────────────
-            if benchmark_prices is not None and benchmark in bar.close.index:
-                benchmark_nav.append(float(bar.close[benchmark]))
 
             # ── Voortgang loggen ──────────────────────────────────
             eval_bar = bar.bar_index - self.feed.config.warmup_bars
@@ -214,15 +247,28 @@ class BacktestEngine:
             logger.info("  Final NAV:    $%.0f", final_nav)
             logger.info("  Total trades: %d", len(self.broker.fills))
             logger.info("  Rebalances:   %d", self._rebalance_count)
+            if self._gross_history:
+                gross = pd.Series([g for _, g in self._gross_history])
+                logger.info(
+                    "  Gross exposure: gem=%.2f min=%.2f | %.0f%% van de dagen defensief",
+                    gross.mean(), gross.min(), 100 * (gross < 0.99).mean(),
+                )
 
         # ── Performance report genereren ─────────────────────────
-        nav_series = self.broker.get_nav_series()
+        eval_start = self.feed.eval_start_date
+        nav_series = self.broker.get_nav_series(since=eval_start)
         if len(nav_series) == 0:
             nav_series = pd.Series([self.cfg.initial_capital, final_nav])
 
-        bench_series = pd.Series(benchmark_nav) if benchmark_nav else None
-        if bench_series is not None and len(bench_series) > 1:
-            bench_series = bench_series / bench_series.iloc[0] * self.cfg.initial_capital
+        # Benchmark op exact dezelfde handelsdagen als de NAV-reeks, zodat
+        # beta en alpha op werkelijk uitgelijnde returns berekend worden.
+        bench_series = None
+        if benchmark_prices is not None and isinstance(nav_series.index, pd.DatetimeIndex):
+            bench_series = benchmark_prices.reindex(nav_series.index).ffill().dropna()
+            if len(bench_series) > 1:
+                bench_series = bench_series / bench_series.iloc[0] * self.cfg.initial_capital
+            else:
+                bench_series = None
 
         report = compute_metrics(
             nav_series=nav_series,
@@ -239,6 +285,66 @@ class BacktestEngine:
 
         return report
 
+    # ─── Sessie-overlay ───────────────────────────────────────────
+
+    def _build_session_overlay(self, verbose: bool = True) -> None:
+        """
+        Bouwt de Azië/Europa-overlay en legt hem op de Amerikaanse
+        handelskalender. Faalt dit (geen data, geen netwerk), dan draait de
+        backtest gewoon door zonder overlay in plaats van af te breken.
+        """
+        try:
+            from backtest.global_sessions import (
+                SessionOverlay,
+                align_to_trading_days,
+                build_session_features,
+            )
+
+            trading_days = self.feed.trading_days
+            raw = build_session_features(
+                start=str(trading_days[0].date()),
+                end=str(trading_days[-1].date()),
+                sources=tuple(self.cfg.session_sources),
+            )
+            aligned = align_to_trading_days(raw, trading_days)
+            self._session_features = aligned
+
+            self._overlay = SessionOverlay(
+                aligned,
+                smoothing_days=self.cfg.session_smoothing_days,
+                min_gross=self.cfg.session_min_gross,
+                max_gross=self.cfg.session_max_gross,
+                sensitivity=self.cfg.session_sensitivity,
+                tilt_strength=self.cfg.session_tilt_strength,
+                step=self.cfg.session_gross_step,
+            )
+            if verbose:
+                logger.info("  %s", self._overlay.describe())
+
+        except Exception as e:
+            logger.warning(
+                "Sessie-overlay niet beschikbaar (%s) — backtest draait zonder "
+                "Azië/Europa-signaal", e,
+            )
+            self._overlay = None
+
+    def session_diagnostics(self) -> pd.DataFrame:
+        """Per handelsdag: risk-on score, gekozen bruto-exposure en de
+        onderliggende Aziatische range-features. Voor inspectie achteraf."""
+        if not self._gross_history:
+            return pd.DataFrame()
+        df = pd.DataFrame(self._gross_history, columns=["date", "gross_exposure"])
+        df = df.set_index("date")
+        if self._session_features is not None:
+            cols = [
+                c for c in [
+                    "risk_on", "asia_range_pos", "asia_breakout_breadth",
+                    "asia_breadth", "asia_vol_z", "europe_range_pos",
+                ] if c in self._session_features.columns
+            ]
+            df = df.join(self._session_features[cols], how="left")
+        return df
+
     # ─── Interne compute methoden ─────────────────────────────────
 
     def _detect_regime(self, returns: pd.DataFrame, bar_idx: int) -> str:
@@ -249,7 +355,7 @@ class BacktestEngine:
             from config.constants import Regime
 
             # Feature vector: [return, vol, momentum]
-            port_ret = returns.mean(axis=1).tail(252)
+            port_ret = returns.tail(252).mean(axis=1)
             vol = port_ret.rolling(20).std().bfill()
             mom = port_ret.rolling(60).sum().fillna(0)
 
@@ -292,7 +398,7 @@ class BacktestEngine:
 
         # Momentum: 12-1 maand return
         if len(prices) >= 252 and self.cfg.use_momentum:
-            mom = prices.iloc[-252] / prices.iloc[-21] - 1
+            mom = prices.iloc[-21] / prices.iloc[-252] - 1
             scores["momentum"] = self._zscore(mom)
 
         # Low volatility
@@ -320,6 +426,9 @@ class BacktestEngine:
     def _compute_technical(self, prices: pd.DataFrame) -> pd.Series:
         if len(prices) < 50:
             return pd.Series(dtype=float)
+        # Alleen de laatste waarde van elke indicator wordt gebruikt; een
+        # venster van 60 bars volstaat voor RSI(14), MA20/MA50 en momentum(20).
+        prices = prices.tail(80)
         composite = pd.Series(0.0, index=prices.columns)
 
         # RSI signal
@@ -340,7 +449,11 @@ class BacktestEngine:
 
         return composite
 
-    def _compute_alpha(self, returns: pd.DataFrame) -> pd.Series:
+    def _compute_alpha(
+        self,
+        returns: pd.DataFrame,
+        factor_tilt: dict[str, float] | None = None,
+    ) -> pd.Series:
         if self._factor_scores is None or self._factor_scores.empty:
             return pd.Series(dtype=float)
 
@@ -351,6 +464,10 @@ class BacktestEngine:
             "quality": self.cfg.quality_weight,
             "low_vol": self.cfg.low_vol_weight,
         }
+
+        # Bij risk-off verschuift gewicht van momentum naar low-vol en quality.
+        if factor_tilt:
+            weights = {k: v * factor_tilt.get(k, 1.0) for k, v in weights.items()}
 
         alpha = pd.Series(0.0, index=factors.index)
         total_w = 0.0

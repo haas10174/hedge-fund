@@ -53,6 +53,7 @@ class HistoricalDataFeed:
         lows: pd.DataFrame | None = None,
         volumes: pd.DataFrame | None = None,
         config: DataFeedConfig | None = None,
+        benchmark: pd.Series | None = None,
     ) -> None:
         self._prices = prices.sort_index()
         self._opens = opens.sort_index() if opens is not None else prices.sort_index()
@@ -69,10 +70,30 @@ class HistoricalDataFeed:
         )
         self._tickers = prices.columns.tolist()
         self._current_idx: int = 0
+        # Log returns één keer vooraf; per bar wordt er alleen nog geslicet.
+        # Voorheen werd dit voor élke bar over de volledige historie herrekend,
+        # wat de looptijd kwadratisch in het aantal bars maakte.
+        self._log_returns = np.log(self._prices / self._prices.shift(1)).iloc[1:]
+        # Benchmark staat buiten het handelsuniversum: hij mag de metrics
+        # voeden zonder dat de optimizer erin kan alloceren.
+        self.benchmark = (
+            benchmark.reindex(self._prices.index).ffill()
+            if benchmark is not None else None
+        )
 
     @property
     def tickers(self) -> list[str]:
         return self._tickers
+
+    @property
+    def trading_days(self) -> pd.DatetimeIndex:
+        return pd.DatetimeIndex(self._prices.index)
+
+    @property
+    def eval_start_date(self) -> pd.Timestamp:
+        """Eerste datum na de warmup — vanaf hier telt de performance."""
+        idx = min(self.config.warmup_bars, len(self._prices) - 1)
+        return pd.Timestamp(self._prices.index[idx])
 
     @property
     def total_bars(self) -> int:
@@ -82,14 +103,27 @@ class HistoricalDataFeed:
     def eval_bars(self) -> int:
         return max(0, len(self._prices) - self.config.warmup_bars)
 
-    def prices_up_to(self, idx: int) -> pd.DataFrame:
-        """Geeft alle prijzen t/m bar idx — geen lookahead."""
-        return self._prices.iloc[: idx + 1]
+    def prices_up_to(self, idx: int, window: int | None = None) -> pd.DataFrame:
+        """
+        Prijzen t/m bar idx — geen lookahead.
+        `window` beperkt tot de laatste n bars: alle indicatoren kijken hooguit
+        252 bars terug, dus de rest meeslepen kost alleen rekentijd.
+        """
+        end = idx + 1
+        start = max(0, end - window) if window else 0
+        return self._prices.iloc[start:end]
 
-    def returns_up_to(self, idx: int) -> pd.DataFrame:
-        """Log returns t/m bar idx."""
-        prices = self.prices_up_to(idx)
-        return np.log(prices / prices.shift(1)).dropna()
+    def returns_up_to(self, idx: int, window: int | None = None) -> pd.DataFrame:
+        """
+        Log returns t/m bar idx, uit de voorberekende matrix.
+
+        Rijen waarin álle tickers ontbreken vervallen; rijen waarin sommige
+        tickers ontbreken blijven staan. Een gewone dropna() zou over twee
+        decennia elke datum vóór de beursgang van de jongste ticker wissen.
+        """
+        end = idx      # _log_returns loopt één bar achter op _prices
+        start = max(0, end - window) if window else 0
+        return self._log_returns.iloc[start:end]
 
     def __iter__(self) -> Iterator[Bar]:
         n = len(self._prices)
@@ -110,6 +144,85 @@ class HistoricalDataFeed:
 
     def in_warmup(self, bar_index: int) -> bool:
         return bar_index < self.config.warmup_bars
+
+    @classmethod
+    def from_provider(
+        cls,
+        tickers: list[str],
+        start: str,
+        end: str,
+        warmup_bars: int = 252,
+        benchmark: str | None = "SPY",
+        sources: tuple[str, ...] = ("cache", "stooq", "yfinance"),
+    ) -> "HistoricalDataFeed":
+        """
+        Laadt het handelsuniversum via de multi-source provider (cache → Stooq →
+        yfinance) plus, apart, de benchmark.
+
+        De warmup wordt vóór `start` opgehaald in plaats van eruit geknipt: zo
+        beslaat de geëvalueerde periode werkelijk het gevraagde venster, en
+        verliest een 20-jaars run niet zijn eerste jaar aan het inlopen van de
+        252-daags vensters.
+        """
+        from data.providers.market_history import load_panel
+
+        # ~1,45 kalenderdag per handelsdag, plus marge.
+        fetch_start = (
+            pd.Timestamp(start) - pd.Timedelta(days=int(warmup_bars * 1.6) + 30)
+        ).strftime("%Y-%m-%d")
+
+        logger.info(
+            "Laden: %d tickers, %s → %s (warmup vanaf %s)",
+            len(tickers), start, end, fetch_start,
+        )
+
+        symbols = list(dict.fromkeys(tickers + ([benchmark] if benchmark else [])))
+        panel = load_panel(symbols, fetch_start, end, sources=sources, min_bars=warmup_bars + 63)
+
+        close = panel["close"]
+        bench_series = close[benchmark].copy() if benchmark in close.columns else None
+        if benchmark and bench_series is None:
+            logger.warning("Benchmark %s niet beschikbaar — alpha/beta blijven leeg", benchmark)
+
+        tradable = [t for t in close.columns if t != benchmark]
+        close = close[tradable].dropna(how="all")
+
+        # Vooruit vullen over lokale feestdagen; nooit achteruit, want dat zou
+        # toekomstige informatie naar voren halen. Tickers die aan het begin
+        # nog niet noteerden houden hun NaN's en worden dan overgeslagen.
+        max_gap = 5
+        close = close.ffill(limit=max_gap)
+
+        # Bars vóór `start` vormen de warmup; het aantal is dus datagedreven.
+        eval_mask = close.index >= pd.Timestamp(start)
+        actual_warmup = int((~eval_mask).sum())
+        if actual_warmup < warmup_bars:
+            logger.warning(
+                "Slechts %d warmup-bars beschikbaar vóór %s (gevraagd: %d)",
+                actual_warmup, start, warmup_bars,
+            )
+
+        logger.info(
+            "Geladen: %d tickers, %d bars (%d warmup + %d evaluatie), %s → %s",
+            len(tradable), len(close), actual_warmup, int(eval_mask.sum()),
+            close.index[0].date(), close.index[-1].date(),
+        )
+
+        def _aligned(field: str) -> pd.DataFrame:
+            df = panel[field].reindex(index=close.index, columns=tradable).ffill(limit=max_gap)
+            # Waar de bar zelf ontbreekt maar de close bekend is, is de meest
+            # eerlijke aanname een vlakke bar op die close.
+            return df.where(df.notna(), close)
+
+        return cls(
+            prices=close,
+            opens=_aligned("open"),
+            highs=_aligned("high"),
+            lows=_aligned("low"),
+            volumes=panel["volume"].reindex(index=close.index, columns=tradable).ffill(limit=max_gap),
+            config=DataFeedConfig(start=start, end=end, warmup_bars=actual_warmup),
+            benchmark=bench_series,
+        )
 
     @classmethod
     def from_yfinance(

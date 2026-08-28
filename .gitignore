@@ -16,3 +16,8 @@ optuna_studies.db
 hedge_fund.db
 logs/
 *.log
+
+# Gedownloade marktdata (kan groot worden; wordt op verzoek opnieuw opgehaald)
+data/cache/ohlcv/*.csv
+backtest_results*.json
+backtest_results*_session_diagnostics.csv
