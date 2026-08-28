@@ -3,7 +3,10 @@
 ## Snel starten
 
 ```bash
-pip install -r requirements.txt
+# Let op: NIET requirements.txt — dat installeert het volledige
+# live-tradingsysteem (PyTorch, transformers, redis, fastapi), ruim 2 GB
+# die de backtest niet gebruikt.
+pip install -r requirements-backtest.txt
 
 # Twee decennia, volledig universum, met de sessie-overlay
 python backtest/runner.py --two-decades
@@ -17,6 +20,18 @@ python backtest/runner.py --start 2005-01-01 --end 2025-01-01
 
 De eerste run downloadt de data en schrijft die naar `data/cache/ohlcv/`.
 Elke volgende run leest uit die cache en heeft geen netwerk meer nodig.
+
+## Benodigde pakketten
+
+`requirements-backtest.txt` bevat precies wat de backtest importeert. Eén
+afhankelijkheid verdient toelichting: **PyPortfolioOpt is niet optioneel.**
+Zonder dat pakket falen de MVO- en Black-Litterman-optimizers, en vangt
+`BacktestEngine._optimize_portfolio` die fout stil af met gelijke gewichten.
+De backtest draait dan gewoon door, maar meet een andere strategie dan je
+denkt te testen — en niets in de uitvoer verraadt dat.
+
+`riskfolio-lib` is wél optioneel: HRP en risk parity hebben een ingebouwde
+pandas-fallback.
 
 ## Waar de data vandaan komt
 

@@ -143,7 +143,8 @@ def _mvo(returns_arr: np.ndarray, alpha_scores: list[float], tickers: list[str])
     alpha = pd.Series(alpha_scores, index=tickers) * 0.02  # scale signals to return units
     mu_blended = mu * 0.5 + alpha * 0.5
     S = risk_models.CovarianceShrinkage(ret_df + 1).ledoit_wolf()
-    ef = EfficientFrontier(mu_blended, S, weight_bounds=(0, 0.05))
+    cap = max(0.05, 1.5 / len(tickers))
+    ef = EfficientFrontier(mu_blended, S, weight_bounds=(0, cap))
     ef.max_sharpe()
     weights = dict(ef.clean_weights())
     return {k: v for k, v in weights.items() if v > 0.001}
@@ -159,7 +160,17 @@ def _black_litterman(returns_arr: np.ndarray, alpha_scores: list[float], tickers
 
     # Equal market cap proxy weights
     market_weights = pd.Series(1.0 / len(tickers), index=tickers)
-    delta = BlackLittermanModel.estimate_risk_aversion(market_weights, S)
+
+    # Risicoaversie: overrendement van de marktportefeuille gedeeld door haar
+    # variantie. PyPortfolioOpt biedt hiervoor market_implied_risk_aversion(),
+    # maar dat verwacht een prijsreeks die we hier niet hebben — en
+    # BlackLittermanModel.estimate_risk_aversion() bestaat niet, waardoor deze
+    # optimizer altijd faalde en de engine stil terugviel op gelijke gewichten.
+    market_var = float(market_weights @ S @ market_weights)
+    market_ret = float(ret_df.mean(axis=1).mean() * 252)
+    delta = (market_ret - 0.02) / market_var if market_var > 1e-12 else 2.5
+    delta = float(np.clip(delta, 1.0, 10.0))    # buiten dit bereik is BL onstabiel
+
     prior = market_implied_prior_returns(market_weights, delta, S)
 
     # Views from alpha signals (positive = expect outperform)
@@ -178,7 +189,8 @@ def _black_litterman(returns_arr: np.ndarray, alpha_scores: list[float], tickers
     cov_bl = bl.bl_cov()
 
     from pypfopt import EfficientFrontier
-    ef = EfficientFrontier(ret_bl, cov_bl, weight_bounds=(0, 0.05))
+    cap = max(0.05, 1.5 / len(tickers))
+    ef = EfficientFrontier(ret_bl, cov_bl, weight_bounds=(0, cap))
     ef.max_sharpe()
     weights = dict(ef.clean_weights())
     return {k: v for k, v in weights.items() if v > 0.001}
